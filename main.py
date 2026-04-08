@@ -1,175 +1,230 @@
 import ollama
 import os
+import sys
 import re
 
 from utils import extract_text_from_pdf
-
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
-from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib import colors
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 
 
-def extract_header_info(text):
-    email = re.findall(r'\S+@\S+', text)
-    phone = re.findall(r'\+?\d[\d\s-]{8,}', text)
+# -------- PATH --------
+def normalize_path(path):
+    path = path.strip().strip('"')
+    if path.startswith("C:\\"):
+        path = path.replace("C:\\", "/mnt/c/")
+        path = path.replace("\\", "/")
+    return path
 
-    lines = text.split("\n")
-    name = lines[0] if lines else ""
 
-    return {
-        "name": name.strip(),
-        "email": email[0] if email else "",
-        "phone": phone[0] if phone else ""
-    }
+# -------- CLEAN TEXT --------
+def clean_text(text):
+    return text.replace("■", "").replace("", "").replace("●", "")
 
-def clean_text(text, header):
-    lines = text.split("\n")
-    cleaned = []
-    seen_sections = set()
+
+# -------- NORMALIZE (FOR DUPLICATE CHECK) --------
+def normalize_line(line):
+    line = line.lower()
+    line = re.sub(r"\s+", " ", line)
+    line = re.sub(r"[^\w\s@]", "", line)
+    return line.strip()
+
+
+# -------- HEADER --------
+def extract_header(text):
+    lines = text.split("\n")[:10]
+
+    header = []
+    seen = set()
 
     for line in lines:
-        line = line.strip()
+        line = clean_text(line.strip())
+        line = re.sub(r"\s+@", "@", line)
 
         if not line:
             continue
 
-        upper = line.upper()
+        norm = normalize_line(line)
 
-        if upper in [
-            "PROFILE", "CONTACT", "LOCATION",
-            "CERTIFICATIONS", "LANGUAGES", "AWARDS"
-        ]:
-            if upper in seen_sections:
-                continue
-            seen_sections.add(upper)
+        if norm not in seen:
+            seen.add(norm)
+            header.append(line)
 
-        if line == header['name'] and line in cleaned:
-            continue
-
-        cleaned.append(line)
-
-    return "\n".join(cleaned)
+    return header[:4]
 
 
-resume_path = input("Enter resume PDF path: ")
+# -------- CERTIFICATIONS --------
+def extract_certifications(text):
+    certs = []
 
-print("\n Paste Job Description (type END to finish):")
+    if "togaf" in text.lower():
+        certs.append("TOGAF Certified")
 
-lines = []
-while True:
-    line = input()
-    if line.strip().upper() == "END":
-        break
-    lines.append(line)
+    if "azure" in text.lower():
+        certs.append("Azure Solution Architect")
 
-job_description = "\n".join(lines)
+    if "scrum" in text.lower() or "csm" in text.lower():
+        certs.append("Certified Scrum Master")
 
-print("\n Starting...")
-
-resume_text = extract_text_from_pdf(resume_path)
-
-print("Resume extracted")
-print("Resume length:", len(resume_text))
-print("JD length:", len(job_description))
+    return list(dict.fromkeys(certs))[:3]
 
 
-header = extract_header_info(resume_text)
+# -------- DETECTORS --------
+def is_bullet(line):
+    return line.startswith(("•", "-", "o", "", "■"))
 
 
-prompt = f"""
-You are a professional resume editor.
+def is_section(line):
+    return line.isupper() and len(line.split()) <= 5
 
-IMPORTANT:
-You are NOT allowed to invent or change facts.
 
-STRICT RULES:
-- Do NOT add new job roles
-- Do NOT change company names
-- Do NOT change dates
-- Do NOT create fake experience
-- Do NOT remove projects
-- Do NOT remove sections
+# -------- LLM --------
+def improve_line(line, jd):
+    prompt = f"""
+Improve this resume bullet professionally.
 
-ONLY DO THIS:
-- Improve wording
-- Add relevant keywords from job description
-- Make bullet points stronger
-- Align existing content with JD
+STRICT:
+- Do NOT add new info
+- Do NOT explain
+- Do NOT hallucinate
+- Only rewrite cleanly
 
-VERY IMPORTANT:
-- Keep EXACT same structure
-- Keep ALL roles exactly
-- Keep ALL projects exactly
-- Only rewrite sentences for better impact
-
-OUTPUT:
-Return the FULL resume with improved wording only.
-Do NOT include the job description.
+LINE:
+{line}
 
 JOB DESCRIPTION:
-{job_description[:1500]}
-
-RESUME:
-{resume_text[:8000]}
+{jd[:500]}
 """
 
-print("Sending to Mistral...")
+    response = ollama.chat(
+        model="mistral",
+        messages=[{"role": "user", "content": prompt}],
+        options={"temperature": 0.2}
+    )
 
-response = ollama.chat(
-    model="mistral",
-    messages=[{"role": "user", "content": prompt}],
-    options={
-        "temperature": 0.3,
-        "num_predict": 3000
-    }
-)
+    text = response["message"]["content"].strip()
 
-print("Got response")
+    # REMOVE LLM GARBAGE
+    if "this revised" in text.lower():
+        return ""
 
-rewritten_resume = response["message"]["content"]
+    return text.replace('"', '')
 
-cleaned_resume = clean_text(rewritten_resume, header)
 
-def save_to_pdf(text, file_name):
-    print("Saving PDF...")
-
+# -------- MAIN --------
+def save_to_pdf(header, certs, resume_text, jd, file_name):
     doc = SimpleDocTemplate(file_name)
     styles = getSampleStyleSheet()
+
+    # STYLES
+    name_style = ParagraphStyle('name', parent=styles['Heading1'], alignment=1)
+    role_style = ParagraphStyle('role', parent=styles['Normal'], alignment=1, textColor=colors.grey)
+
+    default_heading = ParagraphStyle('heading', parent=styles['Heading2'], textColor=colors.darkblue)
+    edu_style = ParagraphStyle('edu', parent=styles['Heading2'], textColor=colors.green)
+    skill_style = ParagraphStyle('skill', parent=styles['Heading2'], textColor=colors.purple)
+
+    cert_style = ParagraphStyle(
+        'cert',
+        parent=styles['Normal'],
+        alignment=1,
+        textColor=colors.white,
+        backColor=colors.HexColor("#0D47A1"),
+        borderPadding=8,
+        spaceAfter=6
+    )
+
     story = []
 
-    for line in text.split("\n"):
-        line = line.strip()
+    # HEADER
+    if header:
+        story.append(Paragraph(header[0], name_style))
+    if len(header) > 1:
+        story.append(Paragraph(header[1], role_style))
+
+    for line in header[2:]:
+        story.append(Paragraph(line, styles["Normal"]))
+
+    story.append(Spacer(1, 10))
+
+    # CERTIFICATIONS
+    if certs:
+        story.append(Paragraph("<b>Certifications</b>", default_heading))
+        for c in certs:
+            story.append(Paragraph(c, cert_style))
+        story.append(Spacer(1, 10))
+
+    # BODY
+    seen_lines = set()
+    current_section = ""
+
+    for raw_line in resume_text.split("\n"):
+        line = clean_text(raw_line.strip())
 
         if not line:
+            continue
+
+        norm = normalize_line(line)
+
+        if norm in seen_lines:
+            continue
+        seen_lines.add(norm)
+
+        if line in header:
+            continue
+
+        # SECTION
+        if is_section(line):
+            current_section = line
+
+            if "EDUCATION" in line:
+                style = edu_style
+            elif "SKILL" in line:
+                style = skill_style
+            else:
+                style = default_heading
+
             story.append(Spacer(1, 10))
+            story.append(Paragraph(f"<b>{line}</b>", style))
+            continue
 
-        elif line.upper() in [
-            "PROFESSIONAL SUMMARY",
-            "SKILLS",
-            "EXPERIENCE",
-            "RESPONSIBILITIES",
-            "PROJECTS",
-            "EDUCATION",
-            "CERTIFICATIONS",
-            "LANGUAGES",
-            "AWARDS"
-        ]:
-            story.append(Spacer(1, 14))
-            story.append(Paragraph(f"<b>{line}</b>", styles["Heading2"]))
+        # BULLET
+        if is_bullet(line):
+            improved = improve_line(line, jd)
 
-        elif line.startswith("-"):
-            story.append(Paragraph(f"• {line[1:]}", styles["Normal"]))
+            if not improved:
+                continue
 
+            story.append(Paragraph(f"• {improved}", styles["Normal"]))
         else:
             story.append(Paragraph(line, styles["Normal"]))
 
     doc.build(story)
 
 
+# -------- EXECUTION --------
+resume_path = normalize_path(input("Enter resume path: "))
 
-base_name = os.path.splitext(os.path.basename(resume_path))[0]
-output_file = f"{base_name}_final_resume.pdf"
+print("1. Paste JD\n2. Load JD")
+choice = input("Choice: ")
 
-save_to_pdf(cleaned_resume, output_file)
+if choice == "1":
+    jd = sys.stdin.read()
+else:
+    jd_path = normalize_path(input("Enter JD path: "))
+    from docx import Document
+    jd = "\n".join([p.text for p in Document(jd_path).paragraphs])
 
-print("\n Resume generated successfully!")
-print(f" File saved as: {output_file}")
+resume_text = extract_text_from_pdf(resume_path)
+resume_text = clean_text(resume_text)
+
+header = extract_header(resume_text)
+certs = extract_certifications(resume_text)
+
+base = os.path.splitext(os.path.basename(resume_path))[0]
+output = f"{base}_updated.pdf"
+
+save_to_pdf(header, certs, resume_text, jd, output)
+
+print(f"\n✅ FINAL UNIVERSAL RESUME: {output}")
